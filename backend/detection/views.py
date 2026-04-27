@@ -2,16 +2,25 @@ import io
 import json
 import os
 import re
+import textwrap
+from datetime import datetime
+from time import perf_counter
 
+from django.conf import settings
+from django.core.mail import EmailMessage
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from PIL import ExifTags, Image
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 
 import google.generativeai as genai
 from .models import IncidentReport, Region, ensure_dummy_data
 
 
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
+GIR_SANCTUARY_NAME = "Gir Wildlife Sanctuary"
+GIR_SANCTUARY_GPS = {"lat": 21.1240, "lng": 70.8240}
 
 
 def _has_allowed_extension(filename):
@@ -115,11 +124,27 @@ def _local_heuristic_analysis(pil_image):
 
 	fire_ratio = len(fire_points) / float(width * height)
 	smoke_ratio = len(smoke_points) / float(width * height)
-	fire_detected = fire_ratio > 0.006 or (fire_ratio > 0.002 and smoke_ratio > 0.03)
+	smoke_only_candidate = fire_ratio <= 0.002 and smoke_ratio > 0.12
+	fire_detected = (
+		fire_ratio > 0.006
+		or (fire_ratio > 0.002 and smoke_ratio > 0.03)
+		or smoke_only_candidate
+	)
 
 	if fire_detected and fire_points:
 		x_values = [point[0] for point in fire_points]
 		y_values = [point[1] for point in fire_points]
+		coordinates = _normalize_coordinates(
+			[
+				min(y_values) / height,
+				min(x_values) / width,
+				max(y_values) / height,
+				max(x_values) / width,
+			]
+		)
+	elif fire_detected and smoke_points:
+		x_values = [point[0] for point in smoke_points]
+		y_values = [point[1] for point in smoke_points]
 		coordinates = _normalize_coordinates(
 			[
 				min(y_values) / height,
@@ -133,6 +158,8 @@ def _local_heuristic_analysis(pil_image):
 
 	if fire_detected and fire_ratio > 0.02:
 		confidence = "High"
+	elif fire_detected and smoke_only_candidate:
+		confidence = "Low"
 	elif fire_detected:
 		confidence = "Low"
 	else:
@@ -162,6 +189,17 @@ def _list_generate_content_models():
 		if name:
 			available.append(name)
 	return available
+
+
+def _unique_model_candidates(candidates):
+	unique = []
+	seen = set()
+	for candidate in candidates:
+		if not candidate or candidate in seen:
+			continue
+		seen.add(candidate)
+		unique.append(candidate)
+	return unique
 
 
 def _resolve_model_name(candidates, available_models):
@@ -194,13 +232,20 @@ def _build_model_candidates(request, role, profile, default_candidates):
 	request_value = request.POST.get(f"{role}_model") or request.GET.get(f"{role}_model")
 	request_candidates = _split_model_candidates(request_value)
 	if request_candidates:
-		return request_candidates
+		return _unique_model_candidates(request_candidates)
 
 	profile_candidates = profile_map.get(profile, [])
 	if profile_candidates:
-		return profile_candidates + list(default_candidates)
+		return _unique_model_candidates(profile_candidates + list(default_candidates))
 
-	return list(default_candidates)
+	return _unique_model_candidates(list(default_candidates))
+
+
+def _prepare_image_for_model(pil_image):
+	# Reduces upload and model processing time while preserving useful scene context.
+	prepared = pil_image.convert("RGB")
+	prepared.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+	return prepared
 
 
 def _extract_json_block(raw_text):
@@ -240,53 +285,196 @@ def _normalize_coordinates(coords):
 
 
 def _db_logistics_mapping(fire_detected, coordinates):
+	ensure_dummy_data()
+	region = Region.objects.prefetch_related("stakeholders").filter(name=GIR_SANCTUARY_NAME).first()
+	if region is None:
+		region = Region.objects.create(
+			name=GIR_SANCTUARY_NAME,
+			latitude=GIR_SANCTUARY_GPS["lat"],
+			longitude=GIR_SANCTUARY_GPS["lng"],
+		)
+
 	if not fire_detected:
 		return {
-			"region": None,
-			"location_name": "No Incident Zone",
+			"region": region,
+			"location_name": GIR_SANCTUARY_NAME,
 			"alerts_sent_to": [],
-			"gps": {"lat": 23.0225, "lng": 72.5714},
+			"ngo_contacts": [],
+			"gps": {"lat": region.latitude, "lng": region.longitude},
 		}
 
-	ensure_dummy_data()
-	regions = list(Region.objects.prefetch_related("stakeholders").order_by("id"))
-	if not regions:
-		return {
-			"region": None,
-			"location_name": "No Incident Zone",
-			"alerts_sent_to": [],
-			"gps": {"lat": 23.0225, "lng": 72.5714},
-		}
-
-	center_weight = sum(coordinates) if coordinates else 0.0
-	region_index = int(center_weight * 100) % len(regions)
-	region = regions[region_index]
+	ngo_contacts = []
+	for item in region.stakeholders.all():
+		if item.stakeholder_type != "NGO":
+			continue
+		ngo_contacts.append(
+			{
+				"name": item.name,
+				"email": item.email,
+				"phone_number": item.phone_number,
+			}
+		)
 
 	return {
 		"region": region,
 		"location_name": region.name,
 		"alerts_sent_to": [item.name for item in region.stakeholders.all()],
+		"ngo_contacts": ngo_contacts,
 		"gps": {"lat": region.latitude, "lng": region.longitude},
+	}
+
+
+def _build_map_link(gps):
+	return f"https://www.google.com/maps?q={gps['lat']:.6f},{gps['lng']:.6f}"
+
+
+def _generate_incident_pdf_bytes(payload, ngo_contact):
+	# Creates a text-based PDF so recipients can copy/paste report content.
+	buffer = io.BytesIO()
+	pdf = canvas.Canvas(buffer, pagesize=A4)
+	page_width, page_height = A4
+
+	lines = [
+		"Wildfire Incident Alert",
+		"",
+		f"Generated At (UTC): {payload['generated_at_utc']}",
+		f"Status: {'FIRE DETECTED' if payload['fire_detected'] else 'NO FIRE'}",
+		f"Confidence: {payload['confidence']}",
+		f"Location: {payload['location_name']}",
+		f"Coordinates: {payload['lat']:.6f}, {payload['lng']:.6f}",
+		f"Map Link: {payload['map_link']}",
+		"",
+		"NGO Recipient Details:",
+		f"Name: {ngo_contact['name']}",
+		f"Email: {ngo_contact['email'] or 'N/A'}",
+		f"Phone: {ngo_contact['phone_number'] or 'N/A'}",
+	]
+
+	pdf.setTitle("Wildfire Incident Alert")
+	pdf.setAuthor("Wildfire Detection System")
+
+	y_position = page_height - 56
+	pdf.setFont("Helvetica-Bold", 18)
+	pdf.drawString(40, y_position, lines[0])
+	y_position -= 34
+
+	pdf.setFont("Helvetica", 12)
+	line_height = 18
+	for raw_line in lines[1:]:
+		for wrapped in textwrap.wrap(raw_line, width=95) or [""]:
+			if y_position < 44:
+				pdf.showPage()
+				pdf.setFont("Helvetica", 12)
+				y_position = page_height - 56
+			pdf.drawString(40, y_position, wrapped)
+			y_position -= line_height
+
+	pdf.save()
+	buffer.seek(0)
+	return buffer.read()
+
+
+def _dispatch_email_alerts(payload):
+	contacts_with_email = [
+		contact for contact in payload["ngo_contacts"] if contact.get("email")
+	]
+	recipients = [contact["email"] for contact in contacts_with_email]
+	if not contacts_with_email:
+		return {
+			"enabled": False,
+			"sent": False,
+			"message": "No NGO email addresses configured.",
+			"recipients": [],
+			"pdf_filenames": [],
+		}
+
+	email_backend = getattr(settings, "EMAIL_BACKEND", "")
+	if "console.EmailBackend" in email_backend:
+		return {
+			"enabled": False,
+			"sent": False,
+			"message": "Email backend is console mode. Configure SMTP for real email sending.",
+			"recipients": recipients,
+			"pdf_filenames": [],
+		}
+
+	smtp_host_user = getattr(settings, "EMAIL_HOST_USER", "")
+	smtp_host_password = getattr(settings, "EMAIL_HOST_PASSWORD", "")
+	if not smtp_host_user or not smtp_host_password:
+		return {
+			"enabled": False,
+			"sent": False,
+			"message": "SMTP credentials missing. Set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD.",
+			"recipients": recipients,
+			"pdf_filenames": [],
+		}
+	sent_recipients = []
+	failed_recipients = []
+	pdf_filenames = []
+
+	for ngo_contact in contacts_with_email:
+		timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+		safe_name = re.sub(r"[^a-zA-Z0-9]+", "_", ngo_contact["name"]).strip("_").lower()
+		pdf_filename = f"wildfire_incident_{safe_name}_{timestamp}.pdf"
+		pdf_bytes = _generate_incident_pdf_bytes(payload, ngo_contact)
+		subject = f"Wildfire Alert for {ngo_contact['name']} - {payload['location_name']}"
+		body = (
+			f"Dear {ngo_contact['name']},\n\n"
+			"Wildfire has been detected near Gir Wildlife Sanctuary.\n\n"
+			f"Location: {payload['location_name']}\n"
+			f"Confidence: {payload['confidence']}\n"
+			f"Coordinates: {payload['lat']:.6f}, {payload['lng']:.6f}\n"
+			f"Map Link: {payload['map_link']}\n\n"
+			"Attached PDF contains this alert for your NGO contact only."
+		)
+
+		message = EmailMessage(
+			subject=subject,
+			body=body,
+			from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@example.com"),
+			to=[ngo_contact["email"]],
+		)
+		message.attach(pdf_filename, pdf_bytes, "application/pdf")
+		try:
+			message.send(fail_silently=False)
+			sent_recipients.append(ngo_contact["email"])
+			pdf_filenames.append(pdf_filename)
+		except Exception:
+			failed_recipients.append(ngo_contact["email"])
+
+	return {
+		"enabled": True,
+		"sent": len(failed_recipients) == 0 and len(sent_recipients) > 0,
+		"message": (
+			"Alert email sent with personalized PDF attachment."
+			if not failed_recipients
+			else f"Partial delivery. Failed recipients: {', '.join(failed_recipients)}"
+		),
+		"recipients": sent_recipients,
+		"failed_recipients": failed_recipients,
+		"pdf_filenames": pdf_filenames,
 	}
 
 
 def _analyze_with_model(model_name, pil_image):
 	prompt = """
-	You are a wildfire emergency vision analyst.
-	Task: detect only true wildfire indicators.
+	You are an expert wildfire emergency vision analyst capable of interpreting natural color, false-color, and infrared aerial/satellite imagery.
+Task: detect wildfire indicators from drone, aerial, or satellite images.
 
-	Strict rules:
-	1) Only mark fire_detected=true for visible flames, active burn front, or smoke plumes clearly linked to a burn source.
-	2) Do NOT classify dense white clouds, fog, haze, bright dry autumn forest, sun glare, or dust as fire.
-	3) If uncertain, set fire_detected=false and confidence_level='None' or 'Low'.
-	4) If fire/smoke exists, return a normalized bounding box in [ymin, xmin, ymax, xmax] where each value is between 0 and 1.
+Strict rules:
+1) Mark fire_detected=true for visible flames, active burn fronts, OR large, continuous smoke plumes originating from a specific point on land.
+2) False-Color/Infrared Rule: In false-color or IR satellite imagery, actively burning fires often appear as unnaturally bright, glowing red, orange, pink, or yellow pixels. Treat these high-contrast thermal signatures as HIGH confidence fires, even if the colors look unnatural.
+3) Plume Trajectory Rule: For high-altitude satellite views, large, directional smoke plumes originating on land are HIGH confidence indicators, even if the majority of the smoke is blowing over the ocean or large bodies of water. Distinguish smoke from clouds by looking for a localized land source, a directional wind-blown shape, and a grayish/brownish tint.
+4) Do NOT classify isolated puffy white clouds, uniform marine layer fog, sun glare, or ocean mist as wildfire.
+5) If uncertain (e.g., general haze with no clear point of origin), set fire_detected=false and confidence_level="Low" or "None".
+6) If fire/smoke exists, return a normalized bounding box encompassing the visible fire front and/or the main body of the smoke plume. Format: [ymin, xmin, ymax, xmax] where each value is a float between 0.0 and 1.0.
 
-	Return valid JSON only:
-	{
-	  "fire_detected": true/false,
-	  "confidence_level": "High" or "Low" or "None",
-	  "coordinates": [ymin, xmin, ymax, xmax]
-	}
+Return valid JSON strictly matching this schema, with no markdown formatting or extra text:
+{
+  "fire_detected": true/false,
+  "confidence_level": "High" or "Low" or "None",
+  "coordinates": [ymin, xmin, ymax, xmax]
+}
 	"""
 
 	model = genai.GenerativeModel(model_name)
@@ -322,6 +510,8 @@ def health_check(request):
 
 @csrf_exempt
 def analyze_fire_incident(request):
+	request_start = perf_counter()
+
 	if request.method != "POST":
 		return JsonResponse({"error": "Use POST with an image file."}, status=405)
 
@@ -343,7 +533,7 @@ def analyze_fire_incident(request):
 	try:
 		raw_image = Image.open(io.BytesIO(image_file.read()))
 		drone_gps = _extract_drone_metadata_gps(raw_image)
-		pil_image = raw_image.convert("RGB")
+		pil_image = _prepare_image_for_model(raw_image)
 	except Exception:
 		return JsonResponse({"error": "Invalid image file."}, status=400)
 
@@ -351,16 +541,12 @@ def analyze_fire_incident(request):
 
 	try:
 		ensure_dummy_data()
-		available_models = _list_generate_content_models()
+		# Avoid model listing call on every request; it adds extra network latency.
+		available_models = []
 		analysis_profile = (
 			request.POST.get("analysis_profile")
 			or request.GET.get("analysis_profile")
 			or "balanced"
-		).strip().lower()
-		analysis_mode = (
-			request.POST.get("analysis_mode")
-			or request.GET.get("analysis_mode")
-			or "ai"
 		).strip().lower()
 		analysis_mode = "ai"
 
@@ -400,9 +586,21 @@ def analyze_fire_incident(request):
 			flash_result = _analyze_with_model(flash_model, pil_image)
 			final_result = flash_result
 			source_model = flash_model
-			if analysis_mode != "fast" and flash_result["confidence"] == "Low":
+			if analysis_profile == "deep" and flash_result["confidence"] == "Low":
 				final_result = _analyze_with_model(pro_model, pil_image)
 				source_model = pro_model
+
+			# If model misses obvious large smoke plume scenes, recover with local smoke heuristic.
+			if not final_result["fire_detected"]:
+				local_hint = _local_heuristic_analysis(pil_image)
+				if local_hint["fire_detected"]:
+					final_result = {
+						"fire_detected": True,
+						"confidence": "Low",
+						"coordinates": local_hint["coordinates"],
+					}
+					source_model = f"{source_model}+smoke-heuristic"
+					warning = "AI result adjusted by smoke plume heuristic for aerial/satellite scene."
 		except Exception as model_exc:
 			if not _is_quota_error(model_exc):
 				raise
@@ -411,11 +609,10 @@ def analyze_fire_incident(request):
 			analysis_mode = "fallback"
 			warning = "Gemini quota exceeded. Used local heuristic analysis mode."
 
-		logistics = _db_logistics_mapping(
-			final_result["fire_detected"], final_result["coordinates"]
-		)
+		logistics = _db_logistics_mapping(final_result["fire_detected"], final_result["coordinates"])
 		final_gps = drone_gps if drone_gps else logistics["gps"]
 		gps_source = "drone_metadata" if drone_gps else "logistics_region_mapping"
+		map_link = _build_map_link(final_gps)
 
 		IncidentReport.objects.create(
 			fire_detected=final_result["fire_detected"],
@@ -425,13 +622,53 @@ def analyze_fire_incident(request):
 			region=logistics["region"],
 		)
 
+		email_status = {
+			"enabled": False,
+			"sent": False,
+			"message": "No email sent because no fire was detected.",
+			"recipients": [],
+			"failed_recipients": [],
+			"pdf_filenames": [],
+		}
+		if final_result["fire_detected"]:
+			email_payload = {
+				"generated_at_utc": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+				"fire_detected": final_result["fire_detected"],
+				"confidence": final_result["confidence"],
+				"location_name": logistics["location_name"],
+				"lat": round(float(final_gps["lat"]), 6),
+				"lng": round(float(final_gps["lng"]), 6),
+				"map_link": map_link,
+				"model_used": source_model,
+				"image_name": image_file.name,
+				"bbox_coordinates": final_result["coordinates"],
+				"ngo_contacts": logistics["ngo_contacts"],
+			}
+			try:
+				email_status = _dispatch_email_alerts(email_payload)
+			except Exception as email_exc:
+				email_status = {
+					"enabled": True,
+					"sent": False,
+					"message": f"Email dispatch failed: {str(email_exc)}",
+					"recipients": [
+						contact["email"]
+						for contact in logistics["ngo_contacts"]
+						if contact.get("email")
+					],
+					"failed_recipients": [],
+					"pdf_filenames": [],
+				}
+
 		response = {
 			"fire_detected": final_result["fire_detected"],
 			"coordinates": final_result["coordinates"],
 			"confidence": final_result["confidence"],
 			"location_name": logistics["location_name"],
 			"alerts_sent_to": logistics["alerts_sent_to"],
+			"ngo_contacts": logistics["ngo_contacts"],
 			"gps": final_gps,
+			"map_link": map_link,
 			"gps_source": gps_source,
 			"drone_metadata": {
 				"has_gps": bool(drone_gps),
@@ -439,8 +676,10 @@ def analyze_fire_incident(request):
 			},
 			"analysis_mode": analysis_mode,
 			"model_used": source_model,
+			"email_status": email_status,
 			"warning": warning,
 			"requested_models": requested_models,
+			"processing_seconds": round(perf_counter() - request_start, 3),
 		}
 		return JsonResponse(response)
 	except Exception as exc:

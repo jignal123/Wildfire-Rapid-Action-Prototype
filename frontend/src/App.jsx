@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Circle, MapContainer, TileLayer, useMap } from 'react-leaflet'
 
-const SECURE_CENTER = { lat: 23.0225, lng: 72.5714 }
+const GIR_CENTER = { lat: 21.124, lng: 70.824 }
 const ALLOWED_EXTENSIONS = ['jpg', 'jpeg', 'tif', 'tiff', 'webp']
 
 function MapController({ center }) {
@@ -45,6 +45,8 @@ function App() {
   const [toast, setToast] = useState({ visible: false, tone: 'info', message: '' })
   const [statusFlash, setStatusFlash] = useState(false)
   const statusCardRef = useRef(null)
+  const resultsPanelRef = useRef(null)
+  const fireDashboardRef = useRef(null)
 
   useEffect(() => {
     if (!selectedFile) {
@@ -99,10 +101,12 @@ function App() {
     }
   }, [result])
 
-  const mapCenter = hasAnalyzed && result?.fire_detected ? result.gps : SECURE_CENTER
-  const stakeholderList = hasAnalyzed ? result?.alerts_sent_to || [] : []
+  const mapCenter = hasAnalyzed ? result?.gps || GIR_CENTER : GIR_CENTER
+  const ngoContacts = hasAnalyzed ? result?.ngo_contacts || [] : []
   const gpsLat = hasAnalyzed ? result?.gps?.lat : null
   const gpsLng = hasAnalyzed ? result?.gps?.lng : null
+  const mapLink = result?.map_link || ''
+  const emailStatus = result?.email_status || null
   const gpsSource = result?.gps_source || 'not_available'
   const gpsSourceLabel =
     gpsSource === 'drone_metadata'
@@ -195,8 +199,18 @@ function App() {
     }
   }
 
+  const scrollToResults = () => {
+    const target = fireDashboardRef.current || statusCardRef.current || resultsPanelRef.current
+    if (!target) {
+      return
+    }
+    requestAnimationFrame(() => {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+
   return (
-    <main className="min-h-screen bg-gradient-to-br from-stone-900 via-emerald-950 to-zinc-900 text-stone-100">
+    <main className="min-h-screen overflow-x-hidden bg-gradient-to-br from-stone-900 via-emerald-950 to-zinc-900 text-stone-100">
       {isLoading ? (
         <div className="fixed inset-0 z-[2500] flex items-center justify-center bg-black/65 backdrop-blur-sm">
           <div className="rounded-2xl border border-emerald-400/40 bg-stone-900/90 px-6 py-5 text-center shadow-2xl">
@@ -228,10 +242,24 @@ function App() {
           <p className="text-xs font-semibold uppercase tracking-[0.24em] text-emerald-300">Wildfire Early Alert System</p>
           <h1 className="mt-2 text-2xl font-bold text-emerald-100 sm:text-3xl">Integrated Command Center</h1>
           <p className="mt-2 text-sm text-emerald-200/80">Flow: Input image - AI analysis - logistics alert output.</p>
+          <div className="mt-4 grid gap-2 sm:grid-cols-3">
+            <div className="rounded-lg border border-stone-700 bg-stone-950/70 px-3 py-2 text-xs text-stone-200">
+              <p className="font-semibold text-emerald-300">Step 1</p>
+              <p>Upload wildfire image</p>
+            </div>
+            <div className="rounded-lg border border-stone-700 bg-stone-950/70 px-3 py-2 text-xs text-stone-200">
+              <p className="font-semibold text-emerald-300">Step 2</p>
+              <p>Run AI incident analysis</p>
+            </div>
+            <div className="rounded-lg border border-stone-700 bg-stone-950/70 px-3 py-2 text-xs text-stone-200">
+              <p className="font-semibold text-emerald-300">Step 3</p>
+              <p>Review results below image and map</p>
+            </div>
+          </div>
         </header>
 
-        <section className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
-          <article className="rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
+        <section className="space-y-5">
+          <article className="min-w-0 rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
             <div
               onDragOver={(event) => {
                 event.preventDefault()
@@ -277,14 +305,24 @@ function App() {
               >
                 {isLoading ? 'Analyzing Incident...' : 'Run AI Incident Analysis'}
               </button>
+              <button
+                type="button"
+                onClick={scrollToResults}
+                className="ml-3 rounded border border-cyan-400/50 px-4 py-2 text-sm font-semibold text-cyan-200 hover:bg-cyan-500/10"
+              >
+                Jump To Results
+              </button>
               {error ? <p className="mt-2 text-sm text-rose-300">{error}</p> : null}
+              <p className="mt-2 text-xs text-stone-400">Tip: use "Jump To Results" to move directly to the incident dashboard section.</p>
             </div>
+          </article>
 
-            <div className="mt-4 rounded-xl border border-stone-700 bg-black/40 p-3">
-              <p className="mb-2 text-xs uppercase tracking-wider text-stone-400">Image Intel Feed</p>
+          <article className="grid gap-5 lg:grid-cols-2">
+            <div className="min-w-0 rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
+              <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-300">Image Intel Feed</h2>
               {previewUrl ? (
-                <div className="relative overflow-hidden rounded-lg">
-                  <img src={previewUrl} alt="Incident preview" className="h-auto w-full object-contain" />
+                <div className="relative overflow-hidden rounded-lg border border-stone-700 bg-black/30">
+                  <img src={previewUrl} alt="Incident preview" className="h-[28rem] w-full object-contain" />
                   {isLoading ? (
                     <div className="absolute inset-0 flex items-center justify-center bg-black/45">
                       <div className="rounded bg-stone-900/90 px-3 py-2 text-xs uppercase tracking-wider text-emerald-300">
@@ -300,14 +338,38 @@ function App() {
                   ) : null}
                 </div>
               ) : (
-                <div className="flex h-52 items-center justify-center rounded-lg border border-stone-800 bg-stone-950 text-stone-500">
+                <div className="flex h-[28rem] items-center justify-center rounded-lg border border-stone-800 bg-stone-950 text-stone-500">
                   No image loaded
                 </div>
               )}
             </div>
+
+            <div className="min-w-0 rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
+              <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-300">Geo Situation Map</h2>
+              <div className="h-[28rem] overflow-hidden rounded-lg border border-stone-700">
+                <MapContainer center={[mapCenter.lat, mapCenter.lng]} zoom={8} className="h-full w-full">
+                  <TileLayer
+                    attribution='&copy; OpenStreetMap contributors'
+                    url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                  />
+                  <MapController center={mapCenter} />
+                  {result?.fire_detected ? (
+                    <Circle
+                      center={[mapCenter.lat, mapCenter.lng]}
+                      radius={12000}
+                      pathOptions={{ color: '#ef4444', fillColor: '#ef4444', fillOpacity: 0.2 }}
+                    />
+                  ) : null}
+                </MapContainer>
+              </div>
+            </div>
           </article>
 
-          <article className="space-y-5">
+          <article ref={resultsPanelRef} className="min-w-0 space-y-5">
+            <div className="rounded-2xl border border-cyan-500/40 bg-cyan-500/10 p-3">
+              <p className="text-xs font-semibold uppercase tracking-[0.22em] text-cyan-200">Results Panel</p>
+              <p className="mt-1 text-sm text-cyan-100">All detection status, dispatch details, and PDFs appear below.</p>
+            </div>
             <div
               ref={statusCardRef}
               className={`rounded-2xl border bg-stone-900/70 p-4 transition-all duration-300 ${
@@ -340,6 +402,78 @@ function App() {
               )}
             </div>
 
+            {result?.fire_detected ? (
+              <div ref={fireDashboardRef} className="rounded-2xl border border-cyan-400/30 bg-stone-900/80 p-4">
+                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-cyan-300">Fire Response Dashboard</h2>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="min-w-0 rounded-lg border border-stone-700 bg-stone-950/80 p-3 text-sm text-stone-200">
+                    <p className="text-xs uppercase tracking-wider text-stone-400">Exact Coordinates</p>
+                    <p className="mt-1">{gpsLat}, {gpsLng}</p>
+                  </div>
+                  <div className="min-w-0 rounded-lg border border-stone-700 bg-stone-950/80 p-3 text-sm text-stone-200">
+                    <p className="text-xs uppercase tracking-wider text-stone-400">Map URL</p>
+                    {mapLink ? (
+                      <a href={mapLink} target="_blank" rel="noreferrer" className="mt-1 inline-block break-all text-cyan-300 underline">
+                        {mapLink}
+                      </a>
+                    ) : (
+                      <p className="mt-1 text-stone-400">Not available</p>
+                    )}
+                  </div>
+                  <div className="min-w-0 rounded-lg border border-stone-700 bg-stone-950/80 p-3 text-sm text-stone-200">
+                    <p className="text-xs uppercase tracking-wider text-stone-400">Email Alert Status</p>
+                    <p className="mt-1">{emailStatus?.message || 'Pending'}</p>
+                    <p className="break-all text-stone-400">Recipients: {emailStatus?.recipients?.join(', ') || 'N/A'}</p>
+                    {emailStatus?.failed_recipients?.length ? (
+                      <p className="break-all text-rose-300">Failed: {emailStatus.failed_recipients.join(', ')}</p>
+                    ) : null}
+                  </div>
+                  <div className="min-w-0 rounded-lg border border-stone-700 bg-stone-950/80 p-3 text-sm text-stone-200">
+                    <p className="text-xs uppercase tracking-wider text-stone-400">PDF Attachment</p>
+                    {emailStatus?.pdf_filenames?.length ? (
+                      <ul className="mt-1 space-y-1">
+                        {emailStatus.pdf_filenames.map((fileName) => (
+                          <li key={fileName} className="break-all text-stone-200">
+                            {fileName}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1">Not generated</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-3 rounded-lg border border-stone-700 bg-stone-950/80 p-3">
+                  <p className="text-xs uppercase tracking-wider text-stone-400">NGO Contact Directory</p>
+                  {ngoContacts.length ? (
+                    <div className="mt-2 overflow-auto">
+                      <table className="min-w-full text-left text-sm text-stone-200">
+                        <thead>
+                          <tr className="text-xs uppercase tracking-wider text-stone-400">
+                            <th className="pr-4">Name</th>
+                            <th className="pr-4">Email</th>
+                            <th>Phone</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {ngoContacts.map((contact) => (
+                            <tr key={contact.name} className="border-t border-stone-800">
+                              <td className="py-2 pr-4">{contact.name}</td>
+                              <td className="py-2 pr-4 break-all">{contact.email || 'N/A'}</td>
+                              <td className="py-2">{contact.phone_number || 'N/A'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-sm text-stone-400">No NGO contacts linked for this location.</p>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
             <div className="rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-300">Incident Details</h2>
               {!hasAnalyzed ? (
@@ -363,10 +497,8 @@ function App() {
                   <p className="text-stone-300">Confidence: {result?.confidence || 'N/A'}</p>
                 </div>
                 <div className="rounded-lg border border-stone-700 bg-stone-950/80 p-3">
-                  <p className="text-xs uppercase tracking-wider text-stone-400">Location + GPS</p>
+                  <p className="text-xs uppercase tracking-wider text-stone-400">Location</p>
                   <p className="mt-1 text-stone-200">{result?.location_name || 'Awaiting analysis'}</p>
-                  <p className="text-stone-300">Latitude: {gpsLat ?? 'N/A'}</p>
-                  <p className="text-stone-300">Longitude: {gpsLng ?? 'N/A'}</p>
                   <p className="mt-2 text-xs text-stone-400">GPS Source</p>
                   <p
                     className={`inline-block rounded-full px-2 py-1 text-xs font-semibold ${
@@ -380,44 +512,6 @@ function App() {
                 </div>
               </div>
               )}
-
-              <div className="mt-3 rounded-lg border border-stone-700 bg-stone-950/80 p-3">
-                <p className="text-xs uppercase tracking-wider text-stone-400">Stakeholders Notified</p>
-                {stakeholderList.length ? (
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    {stakeholderList.map((stakeholder) => (
-                      <span
-                        key={stakeholder}
-                        className="rounded-full border border-amber-300/40 bg-amber-500/15 px-3 py-1 text-xs font-semibold text-amber-200"
-                      >
-                        {stakeholder}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="mt-2 text-sm text-stone-400">No dispatch required for current result.</p>
-                )}
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-stone-700 bg-stone-900/70 p-4">
-              <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-stone-300">Geo Situation Map</h2>
-              <div className="h-64 overflow-hidden rounded-lg">
-                <MapContainer center={[mapCenter.lat, mapCenter.lng]} zoom={8} className="h-full w-full">
-                  <TileLayer
-                    attribution='&copy; OpenStreetMap contributors'
-                    url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                  />
-                  <MapController center={mapCenter} />
-                  {result?.fire_detected ? (
-                    <Circle
-                      center={[mapCenter.lat, mapCenter.lng]}
-                      radius={12000}
-                      pathOptions={{ color: '#ef4444', fillColor: '#ef4444', fillOpacity: 0.2 }}
-                    />
-                  ) : null}
-                </MapContainer>
-              </div>
             </div>
 
             {result?.fire_detected ? (
